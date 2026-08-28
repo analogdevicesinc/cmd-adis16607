@@ -1,0 +1,184 @@
+name: Import Release from Cloudsmith
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact Cloudsmith package version to release (e.g. 1.0.0-d.1). Must match both <project>-<version> and <project>-docs-<version>."
+        required: true
+        type: string
+
+permissions:
+  contents: write # commit, push, create tag + GitHub release
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      CS_NAMESPACE: adi
+      CS_REPO: cmd-raptor
+      CS_USER: svc-cmd-raptor-rw
+      PROJECT: ADIS16607_IMU
+      REQUESTED_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${REQUESTED_VERSION:?version input is required}"
+          echo "Namespace : ${CS_NAMESPACE}"
+          echo "Repository: ${CS_REPO}"
+          echo "Service   : ${CS_USER}"
+          echo "Project   : ${PROJECT}"
+          echo "Version   : ${REQUESTED_VERSION}"
+
+      - name: Checkout target branch
+        uses: actions/checkout@v7
+
+      - name: Download requested packages from Cloudsmith
+        id: fetch
+        shell: bash
+        env:
+          CLOUDSMITH_API_KEY: ${{ secrets.CLOUDSMITH_API_KEY }}
+        run: |
+          set -euo pipefail
+          DL="${RUNNER_TEMP}/cloudsmith-dl"
+          mkdir -p "$DL"
+
+          # Query the Cloudsmith API for the requested version. `name:` is a substring
+          # match, so filter to the exact package name after the query returns.
+          api_query () {
+            curl -fsSL \
+              -H "X-Api-Key: ${CLOUDSMITH_API_KEY}" \
+              -H "Accept: application/json" \
+              "https://api.cloudsmith.io/v1/packages/${CS_NAMESPACE}/${CS_REPO}/?query=name:${1}+version:${REQUESTED_VERSION}&page_size=50" \
+              | jq -c --arg n "$1" '[.[] | select(.name == $n)][0]'
+          }
+
+          DOCS_NAME="${PROJECT}-docs"
+          MAIN_JSON="$(api_query "${PROJECT}")"
+          DOCS_JSON="$(api_query "${DOCS_NAME}")"
+
+          if [ -z "$MAIN_JSON" ] || [ "$MAIN_JSON" = "null" ]; then
+            echo "::error::Package '${PROJECT}' version '${REQUESTED_VERSION}' not found in ${CS_NAMESPACE}/${CS_REPO}"
+            exit 1
+          fi
+          if [ -z "$DOCS_JSON" ] || [ "$DOCS_JSON" = "null" ]; then
+            echo "::error::Package '${DOCS_NAME}' version '${REQUESTED_VERSION}' not found in ${CS_NAMESPACE}/${CS_REPO}"
+            exit 1
+          fi
+
+          MAIN_CDN="$(echo "$MAIN_JSON" | jq -r '.cdn_url')"
+          MAIN_FILE="$(echo "$MAIN_JSON" | jq -r '.filename')"
+          VERSION="$(echo "$MAIN_JSON" | jq -r '.version')"
+          DOCS_CDN="$(echo "$DOCS_JSON" | jq -r '.cdn_url')"
+          DOCS_FILE="$(echo "$DOCS_JSON" | jq -r '.filename')"
+
+          if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
+            echo "::error::Could not read version from Cloudsmith package '${PROJECT}'"
+            exit 1
+          fi
+
+          curl -fsSL -H "X-Api-Key: ${CLOUDSMITH_API_KEY}" -o "${DL}/${MAIN_FILE}" "$MAIN_CDN"
+          curl -fsSL -H "X-Api-Key: ${CLOUDSMITH_API_KEY}" -o "${DL}/${DOCS_FILE}" "$DOCS_CDN"
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=v${VERSION#v}"
+            echo "main_file=${MAIN_FILE}"
+            echo "docs_file=${DOCS_FILE}"
+            echo "dl_dir=${DL}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved ${PROJECT} version ${VERSION} (main=${MAIN_FILE}, docs=${DOCS_FILE})"
+
+      - name: Fail if release already exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.fetch.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Abort BEFORE any destructive work (delete / download / commit) if a
+          # release for this tag already exists. Do not update it.
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "::error::Release ${TAG} already exists; aborting before any changes are made."
+            exit 1
+          fi
+          echo "No existing release ${TAG}; safe to proceed."
+
+      - name: Replace repository content
+        shell: bash
+        env:
+          DL_DIR: ${{ steps.fetch.outputs.dl_dir }}
+          MAIN_FILE: ${{ steps.fetch.outputs.main_file }}
+          DOCS_FILE: ${{ steps.fetch.outputs.docs_file }}
+        run: |
+          set -euo pipefail
+          # Delete everything except .git and .github (working tree only). The single
+          # commit below captures these deletions together with the new content.
+          find . -mindepth 1 -maxdepth 1 ! -name '.git' ! -name '.github' -exec rm -rf {} +
+
+          # Copy the .mltbx into the repo root as-is (keep the Cloudsmith filename).
+          cp "${DL_DIR}/${MAIN_FILE}" "./${MAIN_FILE}"
+
+          # Extract the docs archive to a staging area, then copy the CONTENTS of its
+          # single top-level folder into the repo root (drop the wrapping folder).
+          STAGE="$(mktemp -d)"
+          unzip -q -o "${DL_DIR}/${DOCS_FILE}" -d "$STAGE"
+          shopt -s dotglob nullglob
+          entries=("$STAGE"/*)
+          if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then
+            cp -R "${entries[0]}"/. .
+          else
+            echo "::warning::Expected a single top-level folder in ${DOCS_FILE}; copying all extracted contents to root instead."
+            cp -R "$STAGE"/. .
+          fi
+          rm -rf "$STAGE"
+
+          echo "Repository content replaced with ${MAIN_FILE} + docs contents from ${DOCS_FILE}."
+
+      - name: Commit and push
+        id: commit
+        shell: bash
+        env:
+          VERSION: ${{ steps.fetch.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No content changes to commit."
+            echo "committed=false" >> "$GITHUB_OUTPUT"
+          else
+            git commit -m "Release ${VERSION}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            echo "committed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub release and tag
+        if: steps.commit.outputs.committed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.fetch.outputs.version }}
+          TAG: ${{ steps.fetch.outputs.tag }}
+          DL_DIR: ${{ steps.fetch.outputs.dl_dir }}
+          MAIN_FILE: ${{ steps.fetch.outputs.main_file }}
+        run: |
+          set -euo pipefail
+          ASSET="${DL_DIR}/${MAIN_FILE}"
+          # Git tags/releases carry the "v" prefix; Cloudsmith stores the bare
+          # canonical version (see ADR-029 in adi-innersource/mudi).
+          gh release create "${TAG}" \
+            --target "$(git rev-parse HEAD)" \
+            --title "${TAG}" \
+            --notes "Automated release of ${PROJECT} ${VERSION}." \
+            "${ASSET}"
+          {
+            echo "### Released ${PROJECT} ${TAG}"
+            echo "- Attached asset: ${MAIN_FILE}"
+          } >> "$GITHUB_STEP_SUMMARY"
